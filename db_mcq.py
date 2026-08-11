@@ -23,9 +23,19 @@ import uvicorn
 load_dotenv()
 
 app = FastAPI(title="Quiz Generator API", version="1.3.0")
+
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "ALLOWED_ORIGINS",
+        "https://mcq-generator-frontend-psi.vercel.app,http://127.0.0.1:5500,http://localhost:5500",
+    ).split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
