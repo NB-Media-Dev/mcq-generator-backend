@@ -128,10 +128,48 @@ def init_db():
                 PRIMARY KEY (dy_ques_id, exam_type)
             )
         """)
+        # --- Persistent job tracking (replaces the old in-memory GENERATION_JOBS dict) ---
+        # Storing jobs here means job status survives a process restart, e.g. Render's
+        # free-tier instance spinning down from inactivity and cold-starting again.
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS generation_jobs (
+                job_id VARCHAR(80) PRIMARY KEY,
+                status VARCHAR(10) NOT NULL,
+                progress TEXT,
+                result TEXT,
+                error TEXT,
+                error_status_code INTEGER,
+                created_at REAL NOT NULL
+            )
+        """)
         conn.commit()
 
 
 init_db()
+
+
+def _mark_orphaned_jobs_as_errored():
+    """
+    Runs once at process startup. Any job still marked 'running' at this point
+    belonged to a previous process instance that died (crash, redeploy, or --
+    most commonly on Render's free tier -- the instance spinning down from
+    inactivity and restarting fresh). Those jobs can never finish, so we mark
+    them as errored immediately with a clear message instead of leaving the
+    frontend polling forever or hitting a confusing "Unknown or expired job_id".
+    """
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE generation_jobs SET status = 'error', error = ?, error_status_code = 503 "
+            "WHERE status = 'running'",
+            ("The server restarted while this job was still running (this commonly happens on "
+             "Render's free tier when the instance spins down from inactivity mid-job). "
+             "Please start the generation again.",)
+        )
+        conn.commit()
+
+
+_mark_orphaned_jobs_as_errored()
 
 
 class QuestionItem(BaseModel):
@@ -792,23 +830,94 @@ def validate_and_clean_dy_ques_prefix(dy_ques_prefix: Optional[str]) -> Optional
             detail="Invalid DY Question ID prefix: use only uppercase letters/digits, 2-20 characters (e.g. AI8MA2).")
     return cleaned
 
-
-GENERATION_JOBS: dict = {}
 GENERATION_JOBS_MAX_AGE_SECONDS = 60 * 60 * 2
 
 
-def _prune_old_jobs():
-    now = time.time()
-    stale = [jid for jid, j in GENERATION_JOBS.items() if now - j.get("created_at", now) > GENERATION_JOBS_MAX_AGE_SECONDS]
-    for jid in stale:
-        GENERATION_JOBS.pop(jid, None)
+def db_create_job(job_id: str, total: int) -> None:
+    progress = json.dumps({"stage": "Queued", "generated": 0, "total": total, "wave": 0})
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO generation_jobs (job_id, status, progress, result, error, error_status_code, created_at) "
+            "VALUES (?, 'running', ?, NULL, NULL, NULL, ?)",
+            (job_id, progress, time.time())
+        )
+        conn.commit()
+
+
+def db_update_job_progress(job_id: str, **kwargs) -> None:
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT progress FROM generation_jobs WHERE job_id = ?", (job_id,))
+        row = cursor.fetchone()
+        if not row:
+            return
+        progress = json.loads(row[0]) if row[0] else {}
+        progress.update(kwargs)
+        cursor.execute("UPDATE generation_jobs SET progress = ? WHERE job_id = ?", (json.dumps(progress), job_id))
+        conn.commit()
+
+
+def db_set_job_done(job_id: str, result: dict) -> None:
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE generation_jobs SET status = 'done', result = ? WHERE job_id = ?",
+            (json.dumps(result, ensure_ascii=False), job_id)
+        )
+        conn.commit()
+
+
+def db_set_job_error(job_id: str, error: str, status_code: int = 500) -> None:
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE generation_jobs SET status = 'error', error = ?, error_status_code = ? WHERE job_id = ?",
+            (error, status_code, job_id)
+        )
+        conn.commit()
+
+
+def db_get_job(job_id: str) -> Optional[dict]:
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT status, progress, result, error, error_status_code, created_at "
+            "FROM generation_jobs WHERE job_id = ?",
+            (job_id,)
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        status_val, progress, result, error, error_status_code, created_at = row
+        return {
+            "status": status_val,
+            "progress": json.loads(progress) if progress else {},
+            "result": json.loads(result) if result else None,
+            "error": error,
+            "error_status_code": error_status_code or 500,
+            "created_at": created_at,
+        }
+
+
+def db_delete_job(job_id: str) -> None:
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM generation_jobs WHERE job_id = ?", (job_id,))
+        conn.commit()
+
+
+def db_prune_old_jobs() -> None:
+    cutoff = time.time() - GENERATION_JOBS_MAX_AGE_SECONDS
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM generation_jobs WHERE created_at < ?", (cutoff,))
+        conn.commit()
 
 
 async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_questions, difficulty, dy_code, dy_ques_prefix):
-    job = GENERATION_JOBS[job_id]
-
     def set_progress(**kwargs):
-        job["progress"].update(kwargs)
+        db_update_job_progress(job_id, **kwargs)
 
     try:
         key_pool = _load_gemini_key_pool()
@@ -836,7 +945,6 @@ async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_q
                 detail="Could not extract readable text from the provided PDF file.")
 
         ln_code = detect_language("\n".join(pages_text))
-
 
         existing_group = await asyncio.to_thread(find_existing_group_by_code, dy_code_clean)
         if existing_group:
@@ -1094,18 +1202,13 @@ async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_q
             "quota_limited": quota_limited, "message": message, "questions": all_file_questions
         }
 
-        job["status"] = "done"
-        job["result"] = result
+        db_set_job_done(job_id, result)
         set_progress(stage="Done", generated=len(added_questions))
 
     except HTTPException as e:
-        job["status"] = "error"
-        job["error"] = e.detail
-        job["error_status_code"] = e.status_code
+        db_set_job_error(job_id, e.detail if isinstance(e.detail, str) else str(e.detail), e.status_code)
     except Exception as e:
-        job["status"] = "error"
-        job["error"] = f"An unexpected error occurred: {str(e)}"
-        job["error_status_code"] = 500
+        db_set_job_error(job_id, f"An unexpected error occurred: {str(e)}", 500)
 
 
 @app.post("/generate-questions/start")
@@ -1119,14 +1222,10 @@ async def generate_questions_start(
     dy_code: Annotated[Optional[str], Form()] = None,
     dy_ques_prefix: Annotated[Optional[str], Form()] = None,
 ):
-    _prune_old_jobs()
+    await asyncio.to_thread(db_prune_old_jobs)
     pdf_bytes = await file.read()
     job_id = f"job_{int(time.time()*1000)}_{os.urandom(4).hex()}"
-    GENERATION_JOBS[job_id] = {
-        "status": "running", "created_at": time.time(),
-        "progress": {"stage": "Queued", "generated": 0, "total": num_questions, "wave": 0},
-        "result": None, "error": None,
-    }
+    await asyncio.to_thread(db_create_job, job_id, num_questions)
     asyncio.create_task(_run_generation_job(
         job_id, pdf_bytes, board, standard, subject, num_questions, difficulty, dy_code, dy_ques_prefix
     ))
@@ -1135,9 +1234,14 @@ async def generate_questions_start(
 
 @app.get("/generate-questions/status")
 async def generate_questions_status(job_id: Annotated[str, Query()]):
-    job = GENERATION_JOBS.get(job_id)
+    job = await asyncio.to_thread(db_get_job, job_id)
     if not job:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown or expired job_id.")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Unknown or expired job_id. If this happened right after starting a generation, the "
+                   "server may have restarted mid-job (common on Render's free tier when the instance "
+                   "spins down from inactivity) -- please start the generation again."
+        )
     response_body = {"status": job["status"], "progress": job["progress"]}
     if job["status"] == "done":
         response_body["result"] = job["result"]
@@ -1159,13 +1263,12 @@ async def generate_questions(
 ):
     pdf_bytes = await file.read()
     job_id = f"sync_{int(time.time()*1000)}_{os.urandom(4).hex()}"
-    GENERATION_JOBS[job_id] = {
-        "status": "running", "created_at": time.time(),
-        "progress": {"stage": "Queued", "generated": 0, "total": num_questions, "wave": 0},
-        "result": None, "error": None,
-    }
+    await asyncio.to_thread(db_create_job, job_id, num_questions)
     await _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_questions, difficulty, dy_code, dy_ques_prefix)
-    job = GENERATION_JOBS.pop(job_id)
+    job = await asyncio.to_thread(db_get_job, job_id)
+    await asyncio.to_thread(db_delete_job, job_id)
+    if not job:
+        raise HTTPException(status_code=500, detail="Job vanished unexpectedly.")
     if job["status"] == "error":
         raise HTTPException(status_code=job.get("error_status_code", 500), detail=job["error"])
     return job["result"]
