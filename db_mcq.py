@@ -22,7 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 load_dotenv()
 
-app = FastAPI(title="Quiz Generator API", version="1.3.1")
+app = FastAPI(title="Quiz Generator API", version="1.3.2")
 
 ALLOWED_ORIGINS = [
     o.strip()
@@ -40,14 +40,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-DB_FILE = "quiz.db"
+DB_FILE = os.getenv("DB_FILE_PATH", "quiz.db")
+
 
 LIVE_DB_API_URL = os.getenv("LIVE_DB_API_URL")
 LIVE_DB_API_TOKEN = os.getenv("LIVE_DB_API_TOKEN")
 
 LIVE_DB_CONTENT_TYPE = os.getenv("LIVE_DB_CONTENT_TYPE", "json").strip().lower()
 
-GEMINI_CONCURRENCY = int(os.getenv("GEMINI_CONCURRENCY", "14"))
+GEMINI_CONCURRENCY = int(os.getenv("GEMINI_CONCURRENCY", "6"))
+
 GEMINI_MAX_RETRIES_PER_KEY = int(os.getenv("GEMINI_MAX_RETRIES_PER_KEY", "1"))
 GEMINI_DAILY_COOLDOWN_SECONDS = int(os.getenv("GEMINI_DAILY_COOLDOWN_SECONDS", str(6 * 60 * 60)))
 GEMINI_THINKING_BUDGET = int(os.getenv("GEMINI_THINKING_BUDGET", "0"))
@@ -613,7 +615,11 @@ def distribute_counts(total: int, buckets: int) -> List[int]:
 
 RETRY_DELAY_RE = re.compile(r"'retryDelay':\s*'(\d+(?:\.\d+)?)s'")
 QUOTA_ERROR_MARKERS = ("RESOURCE_EXHAUSTED", "429")
-DAILY_QUOTA_MARKERS = ("PerDay", "per day", "GenerateRequestsPerDayPerProjectPerModel")
+
+DAILY_QUOTA_MARKERS = (
+    "perday", "generaterequestsperdayperprojectpermodel",
+    "prepayment credit", "prepayment credits depleted",
+)
 
 
 def _parse_retry_delay_seconds(error_msg, default: float = 5.0) -> float:
@@ -627,7 +633,7 @@ def _is_quota_error(error_msg) -> bool:
 
 
 def _is_daily_quota_error(error_msg) -> bool:
-    s = str(error_msg)
+    s = str(error_msg).lower()
     return any(marker in s for marker in DAILY_QUOTA_MARKERS)
 
 
@@ -641,7 +647,7 @@ def _key_is_cooling_down(key: str) -> bool:
 
 def _put_key_on_cooldown(key: str, seconds: int, label: str = "") -> None:
     _KEY_COOLDOWN_UNTIL[key] = time.time() + seconds
-    print(f"[quota] {label or 'key'} put on cooldown for {seconds}s (daily quota exhausted).")
+    print(f"[quota] {label or 'key'} put on cooldown for {seconds}s (daily quota/billing exhausted).")
 
 
 async def _get_cached_pdf_file(client, key: str, pdf_bytes: bytes, cache: dict):
@@ -707,7 +713,7 @@ async def _async_call_gemini_chunk(
 
     for label, key, client in key_pool:
         if _key_is_cooling_down(key):
-            print(f"[quota] skipping {label} (on cooldown from an earlier daily-quota hit)")
+            print(f"[quota] skipping {label} (on cooldown from an earlier daily-quota/billing hit)")
             continue
         any_key_usable = True
 
@@ -750,7 +756,7 @@ async def _async_call_gemini_chunk(
                 return QuestionList(questions=[])
 
     if not any_key_usable:
-        print("[quota] Every configured key is currently on cooldown (all daily quotas exhausted). "
+        print("[quota] Every configured key is currently on cooldown (all daily quotas/billing exhausted). "
               "Add another key, wait for the cooldown/UTC quota reset, or enable billing on a key.")
     else:
         print(f"[quota] All usable API key(s) exhausted for this chunk. Last error: {str(last_err)[:300]}")
@@ -919,6 +925,7 @@ def db_prune_old_jobs() -> None:
 
 async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_questions, difficulty, dy_code, dy_ques_prefix):
     def set_progress(**kwargs):
+
         asyncio.create_task(asyncio.to_thread(db_update_job_progress, job_id, **kwargs))
 
     try:
@@ -930,8 +937,9 @@ async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_q
                        "before starting the server, e.g. $env:GEMINI_API_KEY_PAID=\"...\"")
         if all(_key_is_cooling_down(k) for _, k, _ in key_pool):
             raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="All configured Gemini API keys are currently on cooldown from earlier daily-quota "
-                       "exhaustion. Add another key, wait for the quota to reset, or enable billing on one key.")
+                detail="All configured Gemini API keys are currently on cooldown from earlier daily-quota/"
+                       "billing exhaustion. Add another key, wait for the quota to reset, or enable billing "
+                       "on one key.")
 
         dy_code_clean = validate_and_clean_dy_code(dy_code)
         custom_dy_ques_prefix = validate_and_clean_dy_ques_prefix(dy_ques_prefix)
@@ -1181,9 +1189,10 @@ async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_q
             if quota_stopped_early:
                 cooling = [label for label, k, _ in key_pool if _key_is_cooling_down(k)]
                 message = (f"Only {len(added_questions)} of {num_questions} requested questions were generated "
-                           f"because every configured Gemini key hit its daily quota mid-batch: {', '.join(cooling)}. "
-                           f"Add another key in GEMINI_API_KEYS/.env, wait for the daily quota to reset, or enable "
-                           f"billing on a key, then generate again with the same Exam Code to append the rest.")
+                           f"because every configured Gemini key hit its daily quota/billing limit mid-batch: "
+                           f"{', '.join(cooling)}. Add another key in GEMINI_API_KEYS/.env, wait for the daily "
+                           f"quota to reset, or enable billing on a key, then generate again with the same Exam "
+                           f"Code to append the rest.")
             else:
                 message = (f"Only {len(added_questions)} of {num_questions} requested questions were generated after "
                            f"{wave_num} generation rounds. This usually means the source PDF doesn't contain enough "
@@ -1203,7 +1212,8 @@ async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_q
             "type_breakdown": type_breakdown,
             "quota_limited": quota_limited, "message": message, "questions": all_file_questions
         }
-        
+
+
         await asyncio.to_thread(db_set_job_done, job_id, result)
         set_progress(stage="Done", generated=len(added_questions))
 
