@@ -22,7 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 load_dotenv()
 
-app = FastAPI(title="Quiz Generator API", version="1.3.0")
+app = FastAPI(title="Quiz Generator API", version="1.3.1")
 
 ALLOWED_ORIGINS = [
     o.strip()
@@ -74,7 +74,11 @@ ORDER_BY_SEQUENCE = " ORDER BY CAST(dy_order AS INTEGER) ASC"
 
 
 def get_db():
-    return sqlite3.connect(DB_FILE, check_same_thread=False)
+
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=30000;")
+    return conn
 
 
 def init_db():
@@ -128,9 +132,7 @@ def init_db():
                 PRIMARY KEY (dy_ques_id, exam_type)
             )
         """)
-        # --- Persistent job tracking (replaces the old in-memory GENERATION_JOBS dict) ---
-        # Storing jobs here means job status survives a process restart, e.g. Render's
-        # free-tier instance spinning down from inactivity and cold-starting again.
+
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS generation_jobs (
                 job_id VARCHAR(80) PRIMARY KEY,
@@ -917,7 +919,7 @@ def db_prune_old_jobs() -> None:
 
 async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_questions, difficulty, dy_code, dy_ques_prefix):
     def set_progress(**kwargs):
-        db_update_job_progress(job_id, **kwargs)
+        asyncio.create_task(asyncio.to_thread(db_update_job_progress, job_id, **kwargs))
 
     try:
         key_pool = _load_gemini_key_pool()
@@ -1201,14 +1203,17 @@ async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_q
             "type_breakdown": type_breakdown,
             "quota_limited": quota_limited, "message": message, "questions": all_file_questions
         }
-
-        db_set_job_done(job_id, result)
+        
+        await asyncio.to_thread(db_set_job_done, job_id, result)
         set_progress(stage="Done", generated=len(added_questions))
 
     except HTTPException as e:
-        db_set_job_error(job_id, e.detail if isinstance(e.detail, str) else str(e.detail), e.status_code)
+        await asyncio.to_thread(
+            db_set_job_error, job_id,
+            e.detail if isinstance(e.detail, str) else str(e.detail), e.status_code
+        )
     except Exception as e:
-        db_set_job_error(job_id, f"An unexpected error occurred: {str(e)}", 500)
+        await asyncio.to_thread(db_set_job_error, job_id, f"An unexpected error occurred: {str(e)}", 500)
 
 
 @app.post("/generate-questions/start")
