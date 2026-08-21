@@ -30,9 +30,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-DB_FILE = os.getenv("DB_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "quiz.db"))
-print(f"[startup] Using SQLite database at: {DB_FILE}")
+DB_FILE = "quiz.db"
 
 LIVE_DB_API_URL = os.getenv("LIVE_DB_API_URL")
 LIVE_DB_API_TOKEN = os.getenv("LIVE_DB_API_TOKEN")
@@ -53,10 +51,10 @@ GENERATION_CHUNK_SIZE = int(os.getenv("GENERATION_CHUNK_SIZE", "24"))
 GEMINI_MAX_INFLIGHT_PER_KEY = int(os.getenv("GEMINI_MAX_INFLIGHT_PER_KEY", "2"))
 GEMINI_CONCURRENCY_ENV = os.getenv("GEMINI_CONCURRENCY", "").strip()
 
-GEMINI_REQUEST_TIMEOUT_SECONDS = int(os.getenv("GEMINI_REQUEST_TIMEOUT_SECONDS", "28"))
+GEMINI_REQUEST_TIMEOUT_SECONDS = int(os.getenv("GEMINI_REQUEST_TIMEOUT_SECONDS", "90"))
 
 GENERATION_MAX_ROUNDS = int(os.getenv("GENERATION_MAX_ROUNDS", "60"))
-STAGNANT_ROUNDS_LIMIT = int(os.getenv("STAGNANT_ROUNDS_LIMIT", "3"))
+STAGNANT_ROUNDS_LIMIT = int(os.getenv("STAGNANT_ROUNDS_LIMIT", "10"))
 
 GEMINI_MAX_RETRIES_PER_KEY = int(os.getenv("GEMINI_MAX_RETRIES_PER_KEY", "1"))
 GEMINI_DAILY_COOLDOWN_SECONDS = int(os.getenv("GEMINI_DAILY_COOLDOWN_SECONDS", str(6 * 60 * 60)))
@@ -64,6 +62,14 @@ GEMINI_DAILY_COOLDOWN_SECONDS = int(os.getenv("GEMINI_DAILY_COOLDOWN_SECONDS", s
 PUSH_CONCURRENCY = int(os.getenv("PUSH_CONCURRENCY", "5"))
 
 EXAM_TYPE_MAP = {"daily": "daily", "schedule": "schedule", "online": "online"}
+
+JSON_CONTENT_TYPE = "application/json"
+NO_CACHE_CONTROL_VALUE = "no-store, no-cache, must-revalidate, max-age=0"
+NO_CACHE_HEADERS = {
+    "Cache-Control": NO_CACHE_CONTROL_VALUE,
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
 
 QUESTION_COLUMNS = (
     "id, dy_ques_id, dy_code, ln_code, dy_order, dy_pattern, dy_seconds, "
@@ -82,10 +88,7 @@ FILTER_SUBJECT = " AND LOWER(subject) = ?"
 ORDER_BY_SEQUENCE = " ORDER BY CAST(dy_order AS INTEGER) ASC"
 
 def get_db():
-    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    return conn
+    return sqlite3.connect(DB_FILE, check_same_thread=False)
 
 def init_db():
     with get_db() as conn:
@@ -259,42 +262,58 @@ def _body_indicates_failure(detail) -> Optional[str]:
         return "response body had no recognizable success indicator (id/success/data) -- treating as unverified, not a confirmed push"
     return None
 
+async def _send_live_db_request(client: httpx.AsyncClient, payload: dict):
+    """Fire one HTTP attempt at the live DB and normalize the response body."""
+    if LIVE_DB_CONTENT_TYPE == "form":
+        resp = await client.post(LIVE_DB_API_URL, data=payload,
+            headers={"Authorization": f"Bearer {LIVE_DB_API_TOKEN}"}, timeout=25.0)
+    else:
+        resp = await client.post(LIVE_DB_API_URL, json=payload,
+            headers={"Authorization": f"Bearer {LIVE_DB_API_TOKEN}", "Content-Type": JSON_CONTENT_TYPE}, timeout=25.0)
+    try:
+        detail = resp.json()
+    except Exception:
+        detail = resp.text
+    print(f"[live-push] quesId={payload.get('quesId')} content_type={LIVE_DB_CONTENT_TYPE} "
+          f"status={resp.status_code} sent={json.dumps(payload, ensure_ascii=False)[:300]} "
+          f"received={str(detail)[:300]}")
+    return resp, detail
+
+def _evaluate_live_db_response(resp, detail, attempt: int):
+    """Decide whether a response counts as success, and whether it's worth retrying."""
+    http_ok = 200 <= resp.status_code < 300
+    failure_reason = _body_indicates_failure(detail) if http_ok else None
+    if http_ok and not failure_reason:
+        return True, detail, False
+    reason = failure_reason or f"HTTP {resp.status_code}"
+    should_retry = resp.status_code in (429, 500, 502, 503, 504) or bool(failure_reason)
+    fail_detail = {"reason": reason, "response": detail, "attempt": attempt}
+    return False, fail_detail, should_retry
+
 async def post_question_to_live_db(client: httpx.AsyncClient, payload: dict):
     last_ok, last_detail = False, "No attempt made."
     for attempt in range(1, PUSH_RETRY_ATTEMPTS + 1):
+        has_more_attempts = attempt < PUSH_RETRY_ATTEMPTS
         try:
-            if LIVE_DB_CONTENT_TYPE == "form":
-                resp = await client.post(LIVE_DB_API_URL, data=payload,
-                    headers={"Authorization": f"Bearer {LIVE_DB_API_TOKEN}"}, timeout=25.0)
-            else:
-                resp = await client.post(LIVE_DB_API_URL, json=payload,
-                    headers={"Authorization": f"Bearer {LIVE_DB_API_TOKEN}", "Content-Type": "application/json"}, timeout=25.0)
-            try:
-                detail = resp.json()
-            except Exception:
-                detail = resp.text
-            print(f"[live-push] quesId={payload.get('quesId')} content_type={LIVE_DB_CONTENT_TYPE} "
-                  f"status={resp.status_code} sent={json.dumps(payload, ensure_ascii=False)[:300]} "
-                  f"received={str(detail)[:300]}")
-            http_ok = 200 <= resp.status_code < 300
-            failure_reason = _body_indicates_failure(detail) if http_ok else None
-            if http_ok and not failure_reason:
-                return True, detail
-            reason = failure_reason or f"HTTP {resp.status_code}"
-            last_ok, last_detail = False, {"reason": reason, "response": detail, "attempt": attempt}
-            print(f"[live-push] attempt {attempt}/{PUSH_RETRY_ATTEMPTS} failed for quesId={payload.get('quesId')}: {reason}")
-            if resp.status_code in (429, 500, 502, 503, 504) or failure_reason:
-                if attempt < PUSH_RETRY_ATTEMPTS:
-                    await asyncio.sleep(PUSH_RETRY_BACKOFF_SECONDS * attempt)
-                    continue
-            break
+            resp, detail = await _send_live_db_request(client, payload)
         except httpx.RequestError as e:
             last_ok, last_detail = False, f"Network error contacting live DB (attempt {attempt}): {str(e)}"
             print(f"[live-push] {last_detail}")
-            if attempt < PUSH_RETRY_ATTEMPTS:
+            if has_more_attempts:
                 await asyncio.sleep(PUSH_RETRY_BACKOFF_SECONDS * attempt)
                 continue
             break
+
+        ok, detail_out, should_retry = _evaluate_live_db_response(resp, detail, attempt)
+        if ok:
+            return True, detail_out
+        last_ok, last_detail = False, detail_out
+        print(f"[live-push] attempt {attempt}/{PUSH_RETRY_ATTEMPTS} failed for "
+              f"quesId={payload.get('quesId')}: {detail_out['reason']}")
+        if should_retry and has_more_attempts:
+            await asyncio.sleep(PUSH_RETRY_BACKOFF_SECONDS * attempt)
+            continue
+        break
     return last_ok, last_detail
 
 def fetch_rows_by_dy_ques_ids(dy_ques_ids: List[str]):
@@ -386,14 +405,16 @@ def clean_text_for_comparison(text: str) -> str:
     return re.sub(r'\s+', ' ', re.sub(r'[^\w\s]', '', text.lower())).strip()
 
 class DedupState:
-    def __init__(self, global_pairs, file_pairs, similarity_threshold: float = 0.80):
+    def __init__(self, global_pairs, file_pairs, similarity_threshold: float = 0.95):
         self.similarity_threshold = similarity_threshold
-        self.global_exact = {clean_text_for_comparison(text): q_id for q_id, text in global_pairs}
+        self.file_exact = {clean_text_for_comparison(text): q_id for q_id, text in file_pairs}
         self.file_norm = [(q_id, clean_text_for_comparison(text)) for q_id, text in file_pairs]
 
     def check(self, new_q: str):
         cleaned_new = clean_text_for_comparison(new_q)
-        matched_id = self.global_exact.get(cleaned_new)
+        if not cleaned_new:
+            return True, None
+        matched_id = self.file_exact.get(cleaned_new)
         if matched_id is not None:
             return True, matched_id
         for q_id, cleaned_exist in self.file_norm:
@@ -403,8 +424,9 @@ class DedupState:
 
     def register(self, dy_ques_id: str, new_q: str):
         cleaned = clean_text_for_comparison(new_q)
-        self.global_exact[cleaned] = dy_ques_id
-        self.file_norm.append((dy_ques_id, cleaned))
+        if cleaned:
+            self.file_exact[cleaned] = dy_ques_id
+            self.file_norm.append((dy_ques_id, cleaned))
 
 LANGUAGE_NAMES = {"LN01": "Tamil", "LN02": "English"}
 DOUBLE_PULLI_RE = re.compile(r'\u0BCD\u0BCD')
@@ -418,7 +440,7 @@ def normalize_tamil(text: str) -> str:
     return unicodedata.normalize('NFC', text.strip())
 
 LONG_OPTION_EXEMPT_TYPES = {"Assertion and Reason", "Match the Following"}
-MAX_OPTION_WORDS = 4
+MAX_OPTION_WORDS = 35
 
 def option_is_too_long(option_text: str) -> bool:
     return len((option_text or "").split()) > MAX_OPTION_WORDS
@@ -430,8 +452,8 @@ def is_language_pure(combined_text: str, ln_code: str) -> bool:
     if total == 0:
         return True
     if ln_code == "LN01":
-        return latin_chars == 0 or (latin_chars / total) <= 0.12
-    return tamil_chars == 0
+        return latin_chars == 0 or (latin_chars / total) <= 0.15
+    return (tamil_chars / total) <= 0.05
 
 NO_SOURCE_CITATION_INSTRUCTION = (
     "CRITICAL — NEVER cite or refer to the source material's location anywhere in dy_question, "
@@ -441,13 +463,13 @@ NO_SOURCE_CITATION_INSTRUCTION = (
     "question and explanation as standalone, self-contained content, purely about the subject "
     "matter itself, with no mention of the book, page, lesson, chapter, unit, or document at all."
 )
-
+_SOURCE_CITATION_MATERIAL = r'(?:text\s?book|book|pdf|document|page|lesson|chapter|unit|material)'
 SOURCE_CITATION_RE = re.compile(
-    r'(\(?\s*(?:as\s+(?:given|shown|mentioned|stated|discussed)\s+(?:in|on|above|below)?\s*)?'
-    r'(?:refer(?:red)?\s+to\s+)?(?:page|pg\.?|lesson|chapter|unit|section|ch\.?)\s*[:\-]?\s*\d+\s*\)?'
-    r'|as\s+per\s+(?:the\s+)?(?:text\s?book|book|pdf|document|page|lesson|chapter|unit|material)'
-    r'|according\s+to\s+(?:the\s+)?(?:text\s?book|book|pdf|document|page|lesson|chapter|unit|material)'
-    r'|as\s+(?:given|shown|discussed|mentioned|stated)\s+in\s+(?:the\s+)?(?:text\s?book|book|pdf|document|material))',
+    r'(?:\(?\s*(?:as\s+(?:given|shown|mentioned|stated|discussed)\s+(?:in|on|above|below)?\s*)?'
+    r'(?:refer(?:red)?\s+to\s*)?(?:page|pg\.?|lesson|chapter|unit|section|ch\.?)\s*[:\-]?\s*\d+\s*\)?'
+    rf'|as\s+per\s+(?:the\s+)?{_SOURCE_CITATION_MATERIAL}'
+    rf'|according\s+to\s+(?:the\s+)?{_SOURCE_CITATION_MATERIAL}'
+    rf'|as\s+(?:given|shown|discussed|mentioned|stated)\s+in\s+(?:the\s+)?{_SOURCE_CITATION_MATERIAL})',
     re.IGNORECASE
 )
 
@@ -456,7 +478,7 @@ def sanitize_generated_text(text: Optional[str]) -> Optional[str]:
         return text
     cleaned = SOURCE_CITATION_RE.sub('', text)
     cleaned = re.sub(r'[ \t]{2,}', ' ', cleaned)
-    cleaned = re.sub(r'\s+([.,;:])', r'\1', cleaned)
+    cleaned = re.sub(r'\s{1,20}([.,;:])', r'\1', cleaned)
     cleaned = re.sub(r'\n{3,}', '\n\n', cleaned)
     return cleaned.strip()
 
@@ -517,18 +539,9 @@ def build_numerical_theory_instruction(subject: str) -> str:
 QUESTION_TYPES = [
     {"name": "Choose the Correct Answer (MCQ)", "instruction": "Write a straightforward multiple-choice question with one clearly correct answer among the 4 options."},
     {"name": "Fill in the Blanks", "instruction": "Write dy_question as a sentence from the material with a blank shown as '_____' that needs to be filled in; the 4 options are candidate words/phrases to fill the blank."},
-    {"name": "Match the Following", "instruction": "Write dy_question as a 'Match the following' question. It MUST contain BOTH lists, laid out on their own lines, in EXACTLY this shape (use real line breaks, not a paragraph):\nMatch the following:\nList I\n(A) <item>\n(B) <item>\n(C) <item>\n(D) <item>\nList II\n(1) <item>\n(2) <item>\n(3) <item>\n(4) <item>\nEach List I / List II item must be a short, concise term readable within a few seconds. Then each of dy_ans_1..dy_ans_4 must present one complete candidate matching combination written as 'A-1, B-2, C-3, D-4' style (all four letters mapped), with only one option fully correct and the other three each wrong in at least one pairing."},
-    {"name": "Complete the Sentence", "instruction": "Write dy_question as an incomplete sentence taken from the material; the 4 options are different ways to complete it, with only one being grammatically and factually correct."},
-    {"name": "Identify the Correct Statement", "instruction": "Write dy_question asking the reader to identify which one of 4 given statements is correct; each option (dy_ans_1..dy_ans_4) must itself be a full standalone statement."},
-    {"name": "Name the Following", "instruction": "Write dy_question describing a concept, process, place, or thing from the material and asking to name it; the 4 options are candidate names/terms."},
-    {"name": "Which of the following", "instruction": "Write dy_question centered on the phrase 'Which of the following...' with 4 candidate answers."},
-    {"name": "Assertion and Reason", "instruction": "Write dy_question presenting an Assertion (A) and a Reason (R) as two labeled statements drawn from the material. The 4 options must be the standard assertion-reason combinations: (1) both A and R are true and R correctly explains A, (2) both A and R are true but R does not explain A, (3) A is true but R is false, (4) A is false but R is true."},
-    {"name": "Pick The Odd One Out", "instruction": "Write dy_question asking which of the 4 options does not belong with the other three, where the 4 options are related items from the material and one is the odd one out."},
-    {"name": "Correct the Incorrect Statement", "instruction": "Write dy_question presenting a statement from the material that contains a factual error, asking the reader to select the correctly corrected version among the 4 options."},
-    {"name": "Where", "instruction": "Write dy_question as a question beginning with 'Where' asking about a location."},
-    {"name": "Who", "instruction": "Write dy_question as a question beginning with 'Who' asking about a person or entity."},
-    {"name": "What", "instruction": "Write dy_question as a question beginning with 'What' asking to identify something."},
-    {"name": "Which", "instruction": "Write dy_question as a question beginning with 'Which' asking to select among alternatives."},
+    {"name": "True or False", "instruction": "Write dy_question as a factual statement from the material. The 4 options must be: option 1 = 'True', option 2 = 'False', option 3 = 'Partially True', option 4 = 'Cannot be determined'. dy_correct_ans must be 1 or 2 only."},
+    {"name": "Who / What / Where", "instruction": "Write dy_question beginning with Who, What, or Where to ask about a key fact, person, place, or concept from the material; the 4 options are candidate short answers."},
+    {"name": "Match the Following", "instruction": "Write dy_question as a 'Match the following' question with exactly 4 items in List I and 4 in List II. Layout on separate lines:\nList I\n(A) <item>\n(B) <item>\n(C) <item>\n(D) <item>\nList II\n(1) <item>\n(2) <item>\n(3) <item>\n(4) <item>\nEach of dy_ans_1..dy_ans_4 must be a complete matching combination like 'A-1, B-2, C-3, D-4'."},
 ]
 
 def distribute_counts(total: int, buckets: int) -> List[int]:
@@ -629,22 +642,12 @@ def _build_type_plan_clause(type_plan) -> str:
         f"indicate which option is correct."
     )
 
-async def _async_call_gemini_chunk(
-    key_pool, pdf_chunk_bytes, type_plan, avoid_questions, language_name,
-    max_retries_per_key=GEMINI_MAX_RETRIES_PER_KEY,
-    pdf_file_cache=None, pdf_file_locks=None, key_start_index=0, deadline_ts=None,
-    extra_content_instruction="",
-):
+def _build_gemini_chunk_config(type_plan, language_name, extra_content_instruction):
+    """Build the GenerateContentConfig (system instruction + schema) for one chunk call."""
     needed_count = sum(cnt for _, cnt in type_plan)
-    avoid_clause = ""
-    if avoid_questions:
-        joined = "\n".join(f"- {q}" for q in avoid_questions[-100:])
-        avoid_clause = f"\n\nDO NOT generate any questions that rephrase or match these existing questions:\n{joined}"
-
     format_clause = _build_type_plan_clause(type_plan)
-
-    config = types.GenerateContentConfig(
-        response_mime_type="application/json",
+    return types.GenerateContentConfig(
+        response_mime_type=JSON_CONTENT_TYPE,
         response_schema=QuestionList,
         system_instruction=(
             f"Extract EXACTLY {needed_count} UNIQUE multiple-choice questions from this PDF page range. "
@@ -658,15 +661,122 @@ async def _async_call_gemini_chunk(
             f"English phrases next to Tamil words." + (TAMIL_ACCURACY_INSTRUCTION if language_name == "Tamil" else "")
         )
     )
-    prompt_text = f"Generate {needed_count} unique questions in {language_name}, following the format plan exactly.{avoid_clause}"
-    last_err = None
-    any_key_usable = False
 
+def _build_gemini_chunk_prompt(type_plan, avoid_questions, language_name):
+    """Build the user-turn prompt text for one chunk call."""
+    needed_count = sum(cnt for _, cnt in type_plan)
+    avoid_clause = ""
+    if avoid_questions:
+        joined = "\n".join(f"- {q}" for q in avoid_questions[-100:])
+        avoid_clause = f"\n\nDO NOT generate any questions that rephrase or match these existing questions:\n{joined}"
+    return f"Generate {needed_count} unique questions in {language_name}, following the format plan exactly.{avoid_clause}"
+
+async def _resolve_pdf_part(client, key, pdf_chunk_bytes, pdf_file_cache, pdf_file_locks):
+    """Reuse an already-uploaded Files API handle for this key when possible, else inline the bytes."""
+    if pdf_file_cache is not None:
+        lock = (pdf_file_locks or {}).get(key)
+        cached_file = await _get_cached_pdf_file(client, key, pdf_chunk_bytes, pdf_file_cache, lock)
+        if cached_file is not None:
+            return cached_file
+    return types.Part.from_bytes(data=pdf_chunk_bytes, mime_type="application/pdf")
+
+_GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash"]
+
+async def _call_gemini_once(client, contents, config, call_timeout):
+    """A single network call to Gemini; tries 2.5-flash first, falls back to 2.0-flash."""
+    last_err = None
+    for model in _GEMINI_MODELS:
+        try:
+            response = await asyncio.wait_for(
+                client.aio.models.generate_content(model=model, contents=contents, config=config),
+                timeout=call_timeout,
+            )
+            if response.parsed:
+                return response.parsed
+            if response.text:
+                return QuestionList.model_validate_json(response.text)
+            return QuestionList(questions=[])
+        except asyncio.TimeoutError:
+            raise
+        except Exception as e:
+            err_str = str(e)
+            if any(m in err_str for m in ("not found", "not supported", "INVALID_ARGUMENT", "MODEL_NOT_FOUND",
+                                           "does not support", "billing", "USER_PROJECT_DENIED")):
+                print(f"[model-fallback] {model} failed ({err_str[:120]}), trying next model...")
+                last_err = e
+                continue
+            raise
+    raise last_err or RuntimeError("All Gemini models failed")
+
+def _classify_gemini_error(label, key, err_str, attempt, max_retries_per_key, deadline_ts):
+    """
+    Classify an exception raised by the Gemini SDK. Returns (action, detail):
+      ("retry", delay_seconds) -- caller should sleep then retry the same key
+      ("next",  err_str)       -- this key is exhausted/rate-limited; try the next key
+      ("fatal", err_str)       -- non-quota error; caller should give up entirely
+    """
+    if not _is_quota_error(err_str):
+        print(f"[gemini-error] {label} non-quota error (attempt {attempt+1}): {err_str[:600]}")
+        return "next", err_str
+    if _is_daily_quota_error(err_str):
+        _put_key_on_cooldown(key, GEMINI_DAILY_COOLDOWN_SECONDS, label=label)
+        return "next", err_str
+    if attempt < max_retries_per_key:
+        delay = min(_parse_retry_delay_seconds(err_str, default=3.0), 10.0)
+        if deadline_ts is None or time.time() + delay < deadline_ts:
+            print(f"[quota] {label} rate-limited, retrying in {delay:.1f}s "
+                  f"(attempt {attempt + 1}/{max_retries_per_key})")
+            return "retry", delay + 0.3
+    print(f"[quota] {label} exhausted retries for this chunk, trying next key...")
+    return "next", err_str
+
+async def _attempt_key_for_chunk(label, key, client, contents, config, max_retries_per_key, deadline_ts):
+    """
+    Run the retry loop for a single API key. Returns (status, payload):
+      "success"  -- payload is the QuestionList
+      "deadline" -- overall deadline passed; caller must stop entirely
+      "fatal"    -- non-quota error; caller must stop entirely with an empty result
+      "next"     -- this key is exhausted; caller should try the next key
+    """
+    last_err = None
+    for attempt in range(max_retries_per_key + 1):
+        if deadline_ts is not None and time.time() >= deadline_ts:
+            return "deadline", None
+        call_timeout = GEMINI_REQUEST_TIMEOUT_SECONDS
+        if deadline_ts is not None:
+            call_timeout = max(2.0, min(call_timeout, deadline_ts - time.time()))
+        try:
+            return "success", await _call_gemini_once(client, contents, config, call_timeout)
+        except asyncio.TimeoutError:
+            last_err = f"{label} request timed out after {call_timeout:.0f}s"
+            print(f"[timeout] {last_err}, trying next key if available...")
+            return "next", last_err
+        except Exception as e:
+            action, detail = _classify_gemini_error(label, key, str(e), attempt, max_retries_per_key, deadline_ts)
+            if action == "retry":
+                await asyncio.sleep(detail)
+                continue
+            return action, detail
+    return "next", last_err
+
+async def _async_call_gemini_chunk(
+    key_pool, pdf_chunk_bytes, type_plan, avoid_questions, language_name,
+    max_retries_per_key=GEMINI_MAX_RETRIES_PER_KEY,
+    pdf_file_cache=None, pdf_file_locks=None, key_start_index=0, deadline_ts=None,
+    extra_content_instruction="",
+):
     pool_size = len(key_pool)
     if pool_size == 0:
         return QuestionList(questions=[])
+
+    config = _build_gemini_chunk_config(type_plan, language_name, extra_content_instruction)
+    prompt_text = _build_gemini_chunk_prompt(type_plan, avoid_questions, language_name)
+
     start = key_start_index % pool_size
     rotated_pool = key_pool[start:] + key_pool[:start]
+
+    last_err = None
+    any_key_usable = False
 
     for label, key, client in rotated_pool:
         if _key_is_cooling_down(key):
@@ -675,58 +785,17 @@ async def _async_call_gemini_chunk(
             break
         any_key_usable = True
 
-        pdf_part = None
-        if pdf_file_cache is not None:
-            lock = (pdf_file_locks or {}).get(key)
-            cached_file = await _get_cached_pdf_file(client, key, pdf_chunk_bytes, pdf_file_cache, lock)
-            if cached_file is not None:
-                pdf_part = cached_file
-        if pdf_part is None:
-            pdf_part = types.Part.from_bytes(data=pdf_chunk_bytes, mime_type="application/pdf")
-
+        pdf_part = await _resolve_pdf_part(client, key, pdf_chunk_bytes, pdf_file_cache, pdf_file_locks)
         contents = [pdf_part, prompt_text]
 
-        for attempt in range(max_retries_per_key + 1):
-            if deadline_ts is not None and time.time() >= deadline_ts:
-                return QuestionList(questions=[])
-            call_timeout = GEMINI_REQUEST_TIMEOUT_SECONDS
-            if deadline_ts is not None:
-                call_timeout = max(2.0, min(call_timeout, deadline_ts - time.time()))
-            try:
-                response = await asyncio.wait_for(
-                    client.aio.models.generate_content(
-                        model='gemini-2.5-flash', contents=contents, config=config,
-                    ),
-                    timeout=call_timeout,
-                )
-                if response.parsed:
-                    return response.parsed
-                if response.text:
-                    return QuestionList.model_validate_json(response.text)
-                return QuestionList(questions=[])
-            except asyncio.TimeoutError:
-                last_err = f"{label} request timed out after {call_timeout:.0f}s"
-                print(f"[timeout] {last_err}, trying next key if available...")
-                break
-            except Exception as e:
-                err_str = str(e)
-                last_err = err_str
-                if _is_quota_error(err_str):
-                    if _is_daily_quota_error(err_str):
-                        _put_key_on_cooldown(key, GEMINI_DAILY_COOLDOWN_SECONDS, label=label)
-                        break
-                    if attempt < max_retries_per_key:
-                        delay = min(_parse_retry_delay_seconds(err_str, default=3.0), 6.0)
-                        if deadline_ts is not None and time.time() + delay >= deadline_ts:
-                            break
-                        print(f"[quota] {label} hit a rate limit, retrying in {delay:.1f}s "
-                              f"(attempt {attempt + 1}/{max_retries_per_key})")
-                        await asyncio.sleep(delay + 0.3)
-                        continue
-                    print(f"[quota] {label} exhausted its retries for this chunk, trying next key if available...")
-                    break
-                print(f"Error processing chunk via Gemini SDK ({label}): {err_str[:400]}")
-                return QuestionList(questions=[])
+        status, payload = await _attempt_key_for_chunk(
+            label, key, client, contents, config, max_retries_per_key, deadline_ts
+        )
+        if status == "success":
+            return payload
+        if status in ("deadline", "fatal"):
+            return QuestionList(questions=[])
+        last_err = payload  
 
     if not any_key_usable:
         print("[quota] No usable key for this chunk (all on cooldown, or the time budget ran out).")
@@ -762,10 +831,7 @@ def build_mixed_batches(pending_names, target_by_name, type_breakdown, name_to_c
         batches.append(current_batch)
     return batches
 
-def _over_ask_plan(type_plan, ratio=0.3, min_extra=1):
-    """Pad each type's count modestly so language/dedup rejects still leave
-    enough survivors, without repeating the old blanket +60% (which is what
-    made every call ask for far more than needed and burn quota faster)."""
+def _over_ask_plan(type_plan, ratio=0.5, min_extra=2):
     return [(category, cnt + max(min_extra, math.ceil(cnt * ratio))) for category, cnt in type_plan]
 
 async def _dispatch_round(
@@ -871,7 +937,7 @@ def _load_gemini_key_pool() -> List[tuple]:
         k = k.strip()
         if k and k not in ordered_keys:
             ordered_keys.append(k)
-            labels[k] = f"free key #{free_idx}"
+            labels[k] = f"free key {free_idx}"
             free_idx += 1
     single = os.getenv("GEMINI_API_KEY", "").strip()
     if single and single not in ordered_keys:
@@ -904,12 +970,394 @@ def validate_and_clean_dy_ques_prefix(dy_ques_prefix: Optional[str]) -> Optional
 
 GENERATION_JOBS: dict = {}
 GENERATION_JOBS_MAX_AGE_SECONDS = 60 * 60 * 2
+_BACKGROUND_TASKS: set = set()
+
+def _spawn_background_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
 
 def _prune_old_jobs():
     now = time.time()
     stale = [jid for jid, j in GENERATION_JOBS.items() if now - j.get("created_at", now) > GENERATION_JOBS_MAX_AGE_SECONDS]
     for jid in stale:
         GENERATION_JOBS.pop(jid, None)
+
+def _ensure_key_pool_ready(key_pool):
+    """Validate that at least one Gemini key is configured and usable right now."""
+    if not key_pool:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="No Gemini API key configured. Set GEMINI_API_KEY_PAID and/or GEMINI_API_KEYS "
+                   "(comma-separated) -- or the legacy single GEMINI_API_KEY -- in your terminal "
+                   "before starting the server, e.g. $env:GEMINI_API_KEY_PAID=\"...\"")
+    if all(_key_is_cooling_down(k) for _, k, _ in key_pool):
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="All configured Gemini API keys are currently on cooldown from earlier daily-quota "
+                   "exhaustion. Add another key, wait for the quota to reset, or enable billing on one key.")
+
+def _resolve_generation_inputs(dy_code, dy_ques_prefix, difficulty):
+    """Validate/clean the raw form inputs for a generation job."""
+    dy_code_clean = validate_and_clean_dy_code(dy_code)
+    custom_dy_ques_prefix = validate_and_clean_dy_ques_prefix(dy_ques_prefix)
+    clean_difficulty = (difficulty or "EASY").strip().upper()
+    if clean_difficulty not in ("EASY", "MODERATE", "HARD"):
+        clean_difficulty = "EASY"
+    return dy_code_clean, custom_dy_ques_prefix, clean_difficulty
+
+def _resolve_file_group(existing_group, dy_code_clean, board, standard, subject):
+    """Reuse an existing file's board/standard/subject if this dy_code already has
+    one, otherwise derive a fresh file group from the submitted form fields."""
+    if existing_group:
+        return existing_group  
+    return dy_code_clean, board.upper().strip(), standard.strip(), subject.upper().strip()
+
+def _ensure_language_compatible(existing_ln_codes, ln_code, file_key, language_name):
+    """A dy_code group must stay single-language; reject a mismatched upload."""
+    if existing_ln_codes and ln_code not in existing_ln_codes:
+        existing_lang_name = LANGUAGE_NAMES.get(existing_ln_codes[0], existing_ln_codes[0])
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+            detail=(f"'{file_key}' already contains {existing_lang_name} questions, but this PDF was "
+                    f"detected as {language_name}. Mixing languages within the same dy_code group is "
+                    f"not allowed. Upload a {existing_lang_name}-medium PDF for this dy_code, or use a "
+                    f"different dy_code so it doesn't merge with the existing set."))
+
+def _max_id_suffix_by_prefix(rows, prefix):
+    """Highest numeric suffix among dy_ques_ids that start with an exact custom prefix."""
+    max_num = 0
+    for (q_id,) in rows:
+        q_id_str = str(q_id)
+        if q_id_str.startswith(prefix):
+            suffix = q_id_str[len(prefix):]
+            if suffix.isdigit():
+                max_num = max(max_num, int(suffix))
+    return max_num
+
+def _max_id_suffix_by_regex(rows, prefix):
+    """Highest numeric suffix among dy_ques_ids that contain an auto-derived subject prefix."""
+    max_num = 0
+    for (q_id,) in rows:
+        match = re.search(rf'{prefix}(\d+)', str(q_id), re.IGNORECASE)
+        if match:
+            max_num = max(max_num, int(match.group(1)))
+    return max_num
+
+def _load_generation_db_context(file_key, custom_dy_ques_prefix, clean_subject, clean_standard, clean_board):
+    """
+    One synchronous DB round-trip that gathers everything the generation job
+    needs before it starts calling Gemini: existing question text (for dedup),
+    the next available id suffix, and any language already used by this file.
+    """
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT dy_ques_id, dy_question FROM quiz_questions")
+        global_pairs = [(row[0], row[1].strip()) for row in cursor.fetchall()]
+        cursor.execute("SELECT dy_ques_id, dy_question FROM quiz_questions WHERE file_key = ?", (file_key,))
+        file_pairs = [(row[0], row[1].strip()) for row in cursor.fetchall()]
+
+        if custom_dy_ques_prefix:
+            id_prefix = custom_dy_ques_prefix
+            cursor.execute("SELECT dy_ques_id FROM quiz_questions WHERE dy_ques_id LIKE ?", (f"{custom_dy_ques_prefix}%",))
+            max_num = _max_id_suffix_by_prefix(cursor.fetchall(), custom_dy_ques_prefix)
+        else:
+            id_prefix = get_subject_prefix(clean_subject)
+            cursor.execute(
+                "SELECT dy_ques_id FROM quiz_questions WHERE dy_ques_id LIKE ? AND standard = ? AND subject = ? AND board = ?",
+                (f"%{id_prefix}%", clean_standard, clean_subject, clean_board)
+            )
+            max_num = _max_id_suffix_by_regex(cursor.fetchall(), id_prefix)
+
+        cursor.execute("SELECT DISTINCT ln_code FROM quiz_questions WHERE file_key = ?", (file_key,))
+        existing_ln_codes = [r[0] for r in cursor.fetchall()]
+        return global_pairs, file_pairs, id_prefix, max_num, existing_ln_codes
+
+class _GenerationContext:
+    """Read-mostly configuration shared across one generation job's rounds and
+    per-question processing. Kept separate from _GenerationState so it's clear
+    at a glance which fields are ever mutated mid-run."""
+    def __init__(self, type_order, name_to_category, ln_code, language_name, clean_standard,
+                 prefix, dy_code_clean, custom_dy_ques_prefix, clean_subject, clean_board,
+                 file_key, clean_difficulty, num_questions):
+        self.type_order = type_order
+        self.name_to_category = name_to_category
+        self.ln_code = ln_code
+        self.language_name = language_name
+        self.clean_standard = clean_standard
+        self.prefix = prefix
+        self.dy_code_clean = dy_code_clean
+        self.custom_dy_ques_prefix = custom_dy_ques_prefix
+        self.clean_subject = clean_subject
+        self.clean_board = clean_board
+        self.file_key = file_key
+        self.clean_difficulty = clean_difficulty
+        self.num_questions = num_questions
+        self.DB_DY_PATTERN = 1
+        self.DB_DY_SECONDS = 18
+
+class _GenerationState:
+    """Mutable accumulators threaded through the round loop and per-question processing."""
+    def __init__(self, dedup, avoid_texts, current_seq, created_at, type_breakdown, target_by_name):
+        self.dedup = dedup
+        self.avoid_texts = avoid_texts
+        self.current_seq = current_seq
+        self.created_at = created_at
+        self.type_breakdown = type_breakdown
+        self.target_by_name = target_by_name
+        self.records_to_insert = []
+        self.added_questions: List[dict] = []
+        self.duplicate_hits: List[dict] = []
+        self.language_rejects: List[dict] = []
+        self.length_rejects: List[dict] = []
+
+    def add_reject(self, kind, q_text, matched_id=None):
+        entry = {"attempted_question": q_text}
+        if kind == "duplicate":
+            entry["matched_dy_ques_id"] = matched_id
+            self.duplicate_hits.append(entry)
+        elif kind == "corruption":
+            entry["reason"] = "script_corruption"
+            self.language_rejects.append(entry)
+        elif kind == "language":
+            self.language_rejects.append(entry)
+        else:  
+            self.length_rejects.append(entry)
+        self.avoid_texts.append(q_text)
+
+    def accept_question(self, q, q_text, category_name, ctx):
+        self.current_seq += 1
+        seq = self.current_seq
+        dy_ques_id = (f"{ctx.custom_dy_ques_prefix}{seq:02d}" if ctx.custom_dy_ques_prefix
+                      else f"AI{ctx.clean_standard}{ctx.prefix.upper()}{seq:03d}")
+        normalized_ans = normalize_correct_answer(q.dy_correct_ans, q.dy_ans_1, q.dy_ans_2, q.dy_ans_3, q.dy_ans_4)
+        self.records_to_insert.append((
+            dy_ques_id, ctx.dy_code_clean, ctx.ln_code, str(seq), ctx.DB_DY_PATTERN, ctx.DB_DY_SECONDS,
+            q_text, "", q.dy_ans_1, q.dy_ans_2, q.dy_ans_3, q.dy_ans_4, normalized_ans,
+            q.dy_explain, "", self.created_at, None, ctx.clean_subject, ctx.clean_standard,
+            ctx.clean_board, ctx.file_key, ctx.clean_difficulty, ctx.custom_dy_ques_prefix or ""
+        ))
+        self.dedup.register(dy_ques_id, q_text)
+        self.avoid_texts.append(q_text)
+        self.added_questions.append({"dy_ques_id": dy_ques_id, "dy_question": q_text, "question_type": category_name})
+        self.type_breakdown[category_name] += 1
+
+def _resolve_category_name(raw_type, lower_name_lookup, type_breakdown, target_by_name, type_order):
+    """
+    Match the model's dy_type back to one of our known type names. Falls back to
+    whichever pending type still has the largest remaining deficit, so a
+    mislabeled item is still used instead of thrown away.
+    """
+    candidate = lower_name_lookup.get((raw_type or "").strip().lower())
+    if candidate and type_breakdown[candidate] < target_by_name[candidate]:
+        return candidate
+    pending_now = [n for n in type_order if type_breakdown[n] < target_by_name[n]]
+    if not pending_now:
+        return None
+    return max(pending_now, key=lambda n: target_by_name[n] - type_breakdown[n])
+
+def _sanitize_question_text_fields(q):
+    """Normalize Tamil text and strip source citations from every text field on q."""
+    q_text = sanitize_generated_text(normalize_tamil(q.dy_question))
+    q.dy_ans_1 = sanitize_generated_text(normalize_tamil(q.dy_ans_1))
+    q.dy_ans_2 = sanitize_generated_text(normalize_tamil(q.dy_ans_2))
+    q.dy_ans_3 = sanitize_generated_text(normalize_tamil(q.dy_ans_3))
+    q.dy_ans_4 = sanitize_generated_text(normalize_tamil(q.dy_ans_4))
+    q.dy_explain = sanitize_generated_text(normalize_tamil(q.dy_explain))
+    return q_text
+
+def _quality_reject_reason(q_text, q, category_name, ln_code):
+    """Check language purity, script corruption, and option length.
+    Returns a rejection reason string, or None if the question passes all checks."""
+    combined_text = " ".join([q_text, q.dy_ans_1, q.dy_ans_2, q.dy_ans_3, q.dy_ans_4, q.dy_explain])
+    if not is_language_pure(combined_text, ln_code):
+        return "language"
+    if ln_code == "LN01" and has_tamil_corruption(combined_text):
+        return "corruption"
+    if category_name not in LONG_OPTION_EXEMPT_TYPES and any(
+        option_is_too_long(opt) for opt in (q.dy_ans_1, q.dy_ans_2, q.dy_ans_3, q.dy_ans_4)
+    ):
+        return "length"
+    return None
+
+def _process_one_candidate(q, state, ctx, lower_name_lookup):
+    """Validate, sanitize, and (if it passes every check) accept a single candidate question."""
+    resolved_name = _resolve_category_name(
+        q.dy_type, lower_name_lookup, state.type_breakdown, state.target_by_name, ctx.type_order
+    )
+    if resolved_name is None:
+        return
+    if state.type_breakdown[resolved_name] >= state.target_by_name[resolved_name]:
+        return
+
+    q_text = _sanitize_question_text_fields(q)
+    if not q_text:
+        return
+
+    reject_reason = _quality_reject_reason(q_text, q, resolved_name, ctx.ln_code)
+    if reject_reason:
+        state.add_reject(reject_reason, q_text)
+        return
+
+    is_dup, matched_id = state.dedup.check(q_text)
+    if is_dup:
+        state.add_reject("duplicate", q_text, matched_id)
+        return
+
+    state.accept_question(q, q_text, resolved_name, ctx)
+
+def _process_round_results(round_results, state, ctx):
+    """Walk every question returned by a round's Gemini calls and try to accept each one."""
+    lower_name_lookup = {n.lower(): n for n in ctx.type_order}
+    for result in round_results:
+        if result is None:
+            continue
+        for q in result.questions:
+            if len(state.added_questions) >= ctx.num_questions:
+                return
+            _process_one_candidate(q, state, ctx, lower_name_lookup)
+
+def _redistribute_targets(state, ctx, redistribute_cursor):
+    """Once every type has hit its original target but we're still short overall,
+    put all remaining deficit onto MCQ type only — it's the most reliable and
+    fastest for Gemini to produce without quality issues."""
+    deficit = ctx.num_questions - len(state.added_questions)
+    if deficit <= 0:
+        return redistribute_cursor, []
+    mcq_name = ctx.type_order[0]
+    state.target_by_name[mcq_name] += deficit
+    redistribute_cursor += deficit
+    pending_names = [n for n in ctx.type_order if state.type_breakdown[n] < state.target_by_name[n]]
+    return redistribute_cursor, pending_names
+
+def _check_stop_conditions(key_pool, stagnant_rounds, generation_deadline):
+    """Return (should_stop, quota_exhausted, content_exhausted) for the round loop."""
+    if time.time() >= generation_deadline:
+        return True, False, False
+    if all(_key_is_cooling_down(k) for _, k, _ in key_pool):
+        return True, True, False
+    if stagnant_rounds >= STAGNANT_ROUNDS_LIMIT:
+        return True, False, True
+    return False, False, False
+
+def _resolve_pending_names(state, ctx, redistribute_cursor):
+    """List the question types still under target, redistributing any remaining deficit
+    across types once every original target has already been met."""
+    pending_names = [n for n in ctx.type_order if state.type_breakdown[n] < state.target_by_name[n]]
+    if pending_names:
+        return pending_names, redistribute_cursor
+    redistribute_cursor, pending_names = _redistribute_targets(state, ctx, redistribute_cursor)
+    return pending_names, redistribute_cursor
+
+async def _run_generation_rounds(state, ctx, key_pool, pdf_bytes, semaphore, pdf_file_cache, pdf_file_locks,
+                                  generation_deadline, numerical_theory_instruction, set_progress):
+    """Drive the wave-by-wave Gemini calls until the target count is hit, the time
+    budget runs out, every key is exhausted, or several rounds in a row add nothing new."""
+    round_num = 0
+    redistribute_cursor = 0
+    quota_exhausted_flag = False
+    content_exhausted_flag = False
+    stagnant_rounds = 0
+
+    while len(state.added_questions) < ctx.num_questions and round_num < GENERATION_MAX_ROUNDS:
+        should_stop, quota_hit, content_hit = _check_stop_conditions(
+            key_pool, stagnant_rounds, generation_deadline
+        )
+        if should_stop:
+            quota_exhausted_flag, content_exhausted_flag = quota_hit, content_hit
+            break
+
+        pending_names, redistribute_cursor = _resolve_pending_names(state, ctx, redistribute_cursor)
+        if not pending_names:
+            break
+
+        round_num += 1
+        chunk_size = GENERATION_CHUNK_SIZE if round_num == 1 else max(3, GENERATION_CHUNK_SIZE // 2)
+        set_progress(wave=round_num, stage=f"Generating questions (round {round_num})")
+
+        batches = build_mixed_batches(
+            pending_names, state.target_by_name, state.type_breakdown, ctx.name_to_category, chunk_size
+        )
+        avoid_snapshot = state.avoid_texts[-150:]
+        added_before_round = len(state.added_questions)
+
+        round_results = await _dispatch_round(
+            key_pool, pdf_bytes, batches, avoid_snapshot, ctx.language_name,
+            semaphore, pdf_file_cache, pdf_file_locks, generation_deadline,
+            extra_content_instruction=numerical_theory_instruction,
+        )
+        _process_round_results(round_results, state, ctx)
+
+        set_progress(generated=len(state.added_questions))
+        stagnant_rounds = 0 if len(state.added_questions) > added_before_round else stagnant_rounds + 1
+
+    return round_num, quota_exhausted_flag, content_exhausted_flag
+
+def _save_generated_questions(records_to_insert, file_key):
+    with get_db() as conn:
+        cursor = conn.cursor()
+        if records_to_insert:
+            cursor.executemany(
+                """
+                INSERT INTO quiz_questions (
+                    dy_ques_id, dy_code, ln_code, dy_order, dy_pattern, dy_seconds,
+                    dy_question, dy_image_name, dy_ans_1, dy_ans_2, dy_ans_3, dy_ans_4,
+                    dy_correct_ans, dy_explain, dy_explain_image_name, created_at,
+                    updated_at, subject, standard, board, file_key, difficulty, dy_ques_prefix
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                records_to_insert
+            )
+            conn.commit()
+        cursor.execute(BASE_SELECT_QUERY + FILTER_FILE_KEY + ORDER_BY_SEQUENCE, (file_key,))
+        return cursor.fetchall()
+
+def _build_all_file_questions(all_file_rows, added_questions, duplicate_hits):
+    """Merge freshly-saved rows with generation-run metadata (is_new / duplicate_attempts)."""
+    new_ids = {a["dy_ques_id"] for a in added_questions}
+    dup_attempts_by_id: dict = {}
+    for d in duplicate_hits:
+        matched = d["matched_dy_ques_id"]
+        if matched:
+            dup_attempts_by_id[matched] = dup_attempts_by_id.get(matched, 0) + 1
+
+    all_file_questions = []
+    for r in all_file_rows:
+        item = row_to_compact_dict(r)
+        item["is_new"] = item["dy_ques_id"] in new_ids
+        item["duplicate_attempts"] = dup_attempts_by_id.get(item["dy_ques_id"], 0)
+        all_file_questions.append(item)
+    return all_file_questions
+
+def _build_quota_limited_message(state, ctx, quota_exhausted_flag, content_exhausted_flag, time_budget_hit,
+                                  round_num, generation_time_budget, generation_seconds, key_pool):
+    """Pick the right explanation for why fewer questions than requested were generated."""
+    added = len(state.added_questions)
+    if quota_exhausted_flag:
+        cooling = [label for label, k, _ in key_pool if _key_is_cooling_down(k)]
+        return "quota_exhausted", (
+            f"Only {added} of {ctx.num_questions} requested questions were generated "
+            f"because every configured Gemini key hit its daily quota mid-batch: {', '.join(cooling)}. "
+            f"Add another key in GEMINI_API_KEYS/.env, wait for the daily quota to reset, or enable "
+            f"billing on a key, then generate again with the same Exam Code to append the rest.")
+    if content_exhausted_flag:
+        return "content_exhausted", (
+            f"Only {added} of {ctx.num_questions} requested questions were generated. "
+            f"{STAGNANT_ROUNDS_LIMIT} rounds in a row produced no new unique questions, which means "
+            f"the source PDF doesn't contain enough distinct, extractable content to produce that "
+            f"many unique questions without repeating itself. Try requesting fewer questions for "
+            f"this PDF, or generate again with the same Exam Code later to append more once you "
+            f"have additional source material.")
+    if time_budget_hit:
+        return "time_budget", (
+            f"Generated {added} of {ctx.num_questions} requested questions within the "
+            f"{generation_time_budget}s response-time budget ({generation_seconds}s used). "
+            f"Generate again with the same Exam Code to append more -- newly generated questions "
+            f"are appended to the same file without duplicating what's already there.")
+    return "content_exhausted", (
+        f"Only {added} of {ctx.num_questions} requested questions were generated after "
+        f"{round_num} rounds. This usually means the source PDF doesn't contain enough "
+        f"distinct, extractable content to produce that many unique questions without repeating "
+        f"itself. Try requesting fewer questions for this PDF, or generate again with the same "
+        f"Exam Code later to append more once you have additional source material.")
 
 async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_questions, difficulty, dy_code, dy_ques_prefix):
     job = GENERATION_JOBS[job_id]
@@ -919,21 +1367,11 @@ async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_q
 
     try:
         key_pool = _load_gemini_key_pool()
-        if not key_pool:
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="No Gemini API key configured. Set GEMINI_API_KEY_PAID and/or GEMINI_API_KEYS "
-                       "(comma-separated) -- or the legacy single GEMINI_API_KEY -- in your terminal "
-                       "before starting the server, e.g. $env:GEMINI_API_KEY_PAID=\"...\"")
-        if all(_key_is_cooling_down(k) for _, k, _ in key_pool):
-            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="All configured Gemini API keys are currently on cooldown from earlier daily-quota "
-                       "exhaustion. Add another key, wait for the quota to reset, or enable billing on one key.")
+        _ensure_key_pool_ready(key_pool)
 
-        dy_code_clean = validate_and_clean_dy_code(dy_code)
-        custom_dy_ques_prefix = validate_and_clean_dy_ques_prefix(dy_ques_prefix)
-        clean_difficulty = (difficulty or "EASY").strip().upper()
-        if clean_difficulty not in ("EASY", "MODERATE", "HARD"):
-            clean_difficulty = "EASY"
+        dy_code_clean, custom_dy_ques_prefix, clean_difficulty = _resolve_generation_inputs(
+            dy_code, dy_ques_prefix, difficulty
+        )
 
         set_progress(stage="Reading PDF")
         pages_text = await asyncio.to_thread(extract_pages_from_pdf_bytes, pdf_bytes)
@@ -943,86 +1381,41 @@ async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_q
                 detail="Could not extract readable text from the provided PDF file.")
 
         ln_code = detect_language("\n".join(pages_text))
+        language_name = LANGUAGE_NAMES.get(ln_code, "English")
 
         existing_group = await asyncio.to_thread(find_existing_group_by_code, dy_code_clean)
-        if existing_group:
-            file_key, clean_board, clean_standard, clean_subject = existing_group
-        else:
-            clean_subject = subject.upper().strip()
-            clean_standard = standard.strip()
-            clean_board = board.upper().strip()
-            file_key = dy_code_clean
-
-        language_name = LANGUAGE_NAMES.get(ln_code, "English")
+        file_key, clean_board, clean_standard, clean_subject = _resolve_file_group(
+            existing_group, dy_code_clean, board, standard, subject
+        )
 
         numerical_theory_instruction = build_numerical_theory_instruction(clean_subject)
 
-        def get_db_context():
-            with get_db() as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT dy_ques_id, dy_question FROM quiz_questions")
-                global_pairs = [(row[0], row[1].strip()) for row in cursor.fetchall()]
-                cursor.execute("SELECT dy_ques_id, dy_question FROM quiz_questions WHERE file_key = ?", (file_key,))
-                file_pairs = [(row[0], row[1].strip()) for row in cursor.fetchall()]
-
-                if custom_dy_ques_prefix:
-                    id_prefix = custom_dy_ques_prefix
-                    cursor.execute("SELECT dy_ques_id FROM quiz_questions WHERE dy_ques_id LIKE ?", (f"{custom_dy_ques_prefix}%",))
-                    rows = cursor.fetchall()
-                    max_num = 0
-                    for (q_id,) in rows:
-                        q_id_str = str(q_id)
-                        if q_id_str.startswith(custom_dy_ques_prefix):
-                            suffix = q_id_str[len(custom_dy_ques_prefix):]
-                            if suffix.isdigit():
-                                max_num = max(max_num, int(suffix))
-                else:
-                    id_prefix = get_subject_prefix(clean_subject)
-                    cursor.execute(
-                        "SELECT dy_ques_id FROM quiz_questions WHERE dy_ques_id LIKE ? AND standard = ? AND subject = ? AND board = ?",
-                        (f"%{id_prefix}%", clean_standard, clean_subject, clean_board)
-                    )
-                    rows = cursor.fetchall()
-                    max_num = 0
-                    for (q_id,) in rows:
-                        match = re.search(rf'{id_prefix}(\d+)', str(q_id), re.IGNORECASE)
-                        if match:
-                            max_num = max(max_num, int(match.group(1)))
-
-                cursor.execute("SELECT DISTINCT ln_code FROM quiz_questions WHERE file_key = ?", (file_key,))
-                existing_ln_codes = [r[0] for r in cursor.fetchall()]
-                return global_pairs, file_pairs, id_prefix, max_num, existing_ln_codes
-
-        global_pairs, file_pairs, prefix, max_num, existing_ln_codes = await asyncio.to_thread(get_db_context)
-
-        if existing_ln_codes and ln_code not in existing_ln_codes:
-            existing_lang_name = LANGUAGE_NAMES.get(existing_ln_codes[0], existing_ln_codes[0])
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
-                detail=(f"'{file_key}' already contains {existing_lang_name} questions, but this PDF was "
-                        f"detected as {language_name}. Mixing languages within the same dy_code group is "
-                        f"not allowed. Upload a {existing_lang_name}-medium PDF for this dy_code, or use a "
-                        f"different dy_code so it doesn't merge with the existing set."))
+        global_pairs, file_pairs, prefix, max_num, existing_ln_codes = await asyncio.to_thread(
+            _load_generation_db_context, file_key, custom_dy_ques_prefix, clean_subject, clean_standard, clean_board
+        )
+        _ensure_language_compatible(existing_ln_codes, ln_code, file_key, language_name)
 
         dedup = DedupState(global_pairs, file_pairs)
         file_pair_ids = {q_id for q_id, _ in file_pairs}
         other_texts = [text for q_id, text in global_pairs if q_id not in file_pair_ids]
         avoid_texts = [text for _, text in file_pairs] + other_texts[-80:]
 
-        current_seq = max_num
-        created_at = datetime.now().isoformat()
-        DB_DY_PATTERN, DB_DY_SECONDS = 1, 18
-
-        records_to_insert = []
-        added_questions: List[dict] = []
-        duplicate_hits: List[dict] = []
-        language_rejects: List[dict] = []
-        length_rejects: List[dict] = []
-        type_breakdown = {qt["name"]: 0 for qt in QUESTION_TYPES}
-
-        category_targets = distribute_counts(num_questions, len(QUESTION_TYPES))
-        target_by_name = {qt["name"]: t for qt, t in zip(QUESTION_TYPES, category_targets)}
-        name_to_category = {qt["name"]: qt for qt in QUESTION_TYPES}
-        type_order = [qt["name"] for qt in QUESTION_TYPES]
+        state = _GenerationState(
+            dedup=dedup, avoid_texts=avoid_texts, current_seq=max_num, created_at=datetime.now().isoformat(),
+            type_breakdown={qt["name"]: 0 for qt in QUESTION_TYPES},
+            target_by_name=dict(zip(
+                [qt["name"] for qt in QUESTION_TYPES],
+                distribute_counts(num_questions, len(QUESTION_TYPES)),
+            )),
+        )
+        ctx = _GenerationContext(
+            type_order=[qt["name"] for qt in QUESTION_TYPES],
+            name_to_category={qt["name"]: qt for qt in QUESTION_TYPES},
+            ln_code=ln_code, language_name=language_name, clean_standard=clean_standard, prefix=prefix,
+            dy_code_clean=dy_code_clean, custom_dy_ques_prefix=custom_dy_ques_prefix,
+            clean_subject=clean_subject, clean_board=clean_board, file_key=file_key,
+            clean_difficulty=clean_difficulty, num_questions=num_questions,
+        )
 
         effective_concurrency = (
             int(GEMINI_CONCURRENCY_ENV) if GEMINI_CONCURRENCY_ENV
@@ -1034,223 +1427,40 @@ async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_q
 
         set_progress(stage="Generating questions", total=num_questions, generated=0, wave=0)
 
-        def all_keys_exhausted() -> bool:
-            return all(_key_is_cooling_down(k) for _, k, _ in key_pool)
-
-
         generation_time_budget = compute_generation_time_budget(num_questions)
         generation_start_time = time.time()
         save_reserve_seconds = 3.0
         generation_deadline = generation_start_time + generation_time_budget - save_reserve_seconds
 
-        round_num = 0
-        redistribute_cursor = 0
-        quota_exhausted_flag = False
-        content_exhausted_flag = False
-        stagnant_rounds = 0
+        round_num, quota_exhausted_flag, content_exhausted_flag = await _run_generation_rounds(
+            state, ctx, key_pool, pdf_bytes, semaphore, pdf_file_cache, pdf_file_locks,
+            generation_deadline, numerical_theory_instruction, set_progress,
+        )
 
-        while len(added_questions) < num_questions and round_num < GENERATION_MAX_ROUNDS:
-            if time.time() >= generation_deadline:
-                break
-            if all_keys_exhausted():
-                quota_exhausted_flag = True
-                break
-            if stagnant_rounds >= STAGNANT_ROUNDS_LIMIT:
-                content_exhausted_flag = True
-                break
-
-            pending_names = [n for n in type_order if type_breakdown[n] < target_by_name[n]]
-            if not pending_names:
-                deficit = num_questions - len(added_questions)
-                if deficit <= 0:
-                    break
-                for _ in range(deficit):
-                    name = type_order[redistribute_cursor % len(type_order)]
-                    target_by_name[name] += 1
-                    redistribute_cursor += 1
-                pending_names = [n for n in type_order if type_breakdown[n] < target_by_name[n]]
-                if not pending_names:
-                    break
-
-            round_num += 1
-  
-            chunk_size = GENERATION_CHUNK_SIZE if round_num == 1 else max(3, GENERATION_CHUNK_SIZE // 2)
-            set_progress(wave=round_num, stage=f"Generating questions (round {round_num})")
-
-            batches = build_mixed_batches(pending_names, target_by_name, type_breakdown, name_to_category, chunk_size)
-
-            avoid_snapshot = avoid_texts[-150:]
-            added_before_round = len(added_questions)
-            round_results = await _dispatch_round(
-                key_pool, pdf_bytes, batches, avoid_snapshot, language_name,
-                semaphore, pdf_file_cache, pdf_file_locks, generation_deadline,
-                extra_content_instruction=numerical_theory_instruction,
-            )
-
-            lower_name_lookup = {n.lower(): n for n in type_order}
-
-            def resolve_category_name(raw_type: str) -> Optional[str]:
-                """Match the model's dy_type back to one of our known type
-                names. Falls back to whichever pending type still has the
-                largest remaining deficit, so a mislabeled item is still
-                used instead of thrown away."""
-                candidate = lower_name_lookup.get((raw_type or "").strip().lower())
-                if candidate and type_breakdown[candidate] < target_by_name[candidate]:
-                    return candidate
-                pending_now = [n for n in type_order if type_breakdown[n] < target_by_name[n]]
-                if not pending_now:
-                    return None
-                return max(pending_now, key=lambda n: target_by_name[n] - type_breakdown[n])
-
-            for result in round_results:
-                if result is None:
-                    continue
-                for q in result.questions:
-                    if len(added_questions) >= num_questions:
-                        break
-                    resolved_name = resolve_category_name(q.dy_type)
-                    if resolved_name is None:
-                        continue
-                    category = name_to_category[resolved_name]
-                    if type_breakdown[category["name"]] >= target_by_name[category["name"]]:
-                        continue
-
-                    q_text = sanitize_generated_text(normalize_tamil(q.dy_question))
-                    q.dy_ans_1 = sanitize_generated_text(normalize_tamil(q.dy_ans_1))
-                    q.dy_ans_2 = sanitize_generated_text(normalize_tamil(q.dy_ans_2))
-                    q.dy_ans_3 = sanitize_generated_text(normalize_tamil(q.dy_ans_3))
-                    q.dy_ans_4 = sanitize_generated_text(normalize_tamil(q.dy_ans_4))
-                    q.dy_explain = sanitize_generated_text(normalize_tamil(q.dy_explain))
-                    if not q_text:
-                        continue
-
-                    combined_text = " ".join([q_text, q.dy_ans_1, q.dy_ans_2, q.dy_ans_3, q.dy_ans_4, q.dy_explain])
-                    if not is_language_pure(combined_text, ln_code):
-                        language_rejects.append({"attempted_question": q_text})
-                        avoid_texts.append(q_text)
-                        continue
-
-                    if ln_code == "LN01" and has_tamil_corruption(combined_text):
-                        language_rejects.append({"attempted_question": q_text, "reason": "script_corruption"})
-                        avoid_texts.append(q_text)
-                        continue
-
-                    if category["name"] not in LONG_OPTION_EXEMPT_TYPES and any(
-                        option_is_too_long(opt) for opt in (q.dy_ans_1, q.dy_ans_2, q.dy_ans_3, q.dy_ans_4)
-                    ):
-                        length_rejects.append({"attempted_question": q_text})
-                        avoid_texts.append(q_text)
-                        continue
-
-                    is_dup, matched_id = dedup.check(q_text)
-                    if is_dup:
-                        duplicate_hits.append({"attempted_question": q_text, "matched_dy_ques_id": matched_id})
-                        avoid_texts.append(q_text)
-                        continue
-
-                    current_seq += 1
-                    dy_ques_id = (f"{custom_dy_ques_prefix}{current_seq:02d}" if custom_dy_ques_prefix
-                                  else f"AI{clean_standard}{prefix.upper()}{current_seq:03d}")
-                    dy_order = str(current_seq)
-                    normalized_ans = normalize_correct_answer(q.dy_correct_ans, q.dy_ans_1, q.dy_ans_2, q.dy_ans_3, q.dy_ans_4)
-
-                    records_to_insert.append((
-                        dy_ques_id, dy_code_clean, ln_code, dy_order, DB_DY_PATTERN, DB_DY_SECONDS,
-                        q_text, "", normalize_tamil(q.dy_ans_1), normalize_tamil(q.dy_ans_2),
-                        normalize_tamil(q.dy_ans_3), normalize_tamil(q.dy_ans_4), normalized_ans,
-                        normalize_tamil(q.dy_explain), "", created_at, None, clean_subject, clean_standard,
-                        clean_board, file_key, clean_difficulty, custom_dy_ques_prefix or ""
-                    ))
-                    dedup.register(dy_ques_id, q_text)
-                    avoid_texts.append(q_text)
-                    added_questions.append({"dy_ques_id": dy_ques_id, "dy_question": q_text, "question_type": category["name"]})
-                    type_breakdown[category["name"]] += 1
-
-            set_progress(generated=len(added_questions))
-            stagnant_rounds = 0 if len(added_questions) > added_before_round else stagnant_rounds + 1
-
-        time_budget_hit = time.time() >= generation_deadline and len(added_questions) < num_questions
+        time_budget_hit = time.time() >= generation_deadline and len(state.added_questions) < num_questions
         generation_seconds = round(time.time() - generation_start_time, 1)
 
         set_progress(stage="Saving to database")
+        all_file_rows = await asyncio.to_thread(_save_generated_questions, state.records_to_insert, file_key)
+        all_file_questions = _build_all_file_questions(all_file_rows, state.added_questions, state.duplicate_hits)
 
-        def save_generated_questions():
-            with get_db() as conn:
-                cursor = conn.cursor()
-                if records_to_insert:
-                    cursor.executemany(
-                        """
-                        INSERT INTO quiz_questions (
-                            dy_ques_id, dy_code, ln_code, dy_order, dy_pattern, dy_seconds,
-                            dy_question, dy_image_name, dy_ans_1, dy_ans_2, dy_ans_3, dy_ans_4,
-                            dy_correct_ans, dy_explain, dy_explain_image_name, created_at,
-                            updated_at, subject, standard, board, file_key, difficulty, dy_ques_prefix
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        records_to_insert
-                    )
-                    conn.commit()
-                cursor.execute(BASE_SELECT_QUERY + FILTER_FILE_KEY + ORDER_BY_SEQUENCE, (file_key,))
-                return cursor.fetchall()
-
-        all_file_rows = await asyncio.to_thread(save_generated_questions)
-
-        new_ids = {a["dy_ques_id"] for a in added_questions}
-        dup_attempts_by_id: dict = {}
-        for d in duplicate_hits:
-            matched = d["matched_dy_ques_id"]
-            if matched:
-                dup_attempts_by_id[matched] = dup_attempts_by_id.get(matched, 0) + 1
-
-        all_file_questions = []
-        for r in all_file_rows:
-            item = row_to_compact_dict(r)
-            item["is_new"] = item["dy_ques_id"] in new_ids
-            item["duplicate_attempts"] = dup_attempts_by_id.get(item["dy_ques_id"], 0)
-            all_file_questions.append(item)
-
-        quota_limited = (num_questions - len(added_questions)) > 0
-        message = None
-        quota_limited_reason = None
+        quota_limited = (num_questions - len(state.added_questions)) > 0
+        quota_limited_reason, message = None, None
         if quota_limited:
-            if quota_exhausted_flag:
-                quota_limited_reason = "quota_exhausted"
-                cooling = [label for label, k, _ in key_pool if _key_is_cooling_down(k)]
-                message = (f"Only {len(added_questions)} of {num_questions} requested questions were generated "
-                           f"because every configured Gemini key hit its daily quota mid-batch: {', '.join(cooling)}. "
-                           f"Add another key in GEMINI_API_KEYS/.env, wait for the daily quota to reset, or enable "
-                           f"billing on a key, then generate again with the same Exam Code to append the rest.")
-            elif content_exhausted_flag:
-                quota_limited_reason = "content_exhausted"
-                message = (f"Only {len(added_questions)} of {num_questions} requested questions were generated. "
-                           f"{STAGNANT_ROUNDS_LIMIT} rounds in a row produced no new unique questions, which means "
-                           f"the source PDF doesn't contain enough distinct, extractable content to produce that "
-                           f"many unique questions without repeating itself. Try requesting fewer questions for "
-                           f"this PDF, or generate again with the same Exam Code later to append more once you "
-                           f"have additional source material.")
-            elif time_budget_hit:
-                quota_limited_reason = "time_budget"
-                message = (f"Generated {len(added_questions)} of {num_questions} requested questions within the "
-                           f"{generation_time_budget}s response-time budget ({generation_seconds}s used). "
-                           f"Generate again with the same Exam Code to append more -- newly generated questions "
-                           f"are appended to the same file without duplicating what's already there.")
-            else:
-                quota_limited_reason = "content_exhausted"
-                message = (f"Only {len(added_questions)} of {num_questions} requested questions were generated after "
-                           f"{round_num} rounds. This usually means the source PDF doesn't contain enough "
-                           f"distinct, extractable content to produce that many unique questions without repeating "
-                           f"itself. Try requesting fewer questions for this PDF, or generate again with the same "
-                           f"Exam Code later to append more once you have additional source material.")
+            quota_limited_reason, message = _build_quota_limited_message(
+                state, ctx, quota_exhausted_flag, content_exhausted_flag, time_budget_hit,
+                round_num, generation_time_budget, generation_seconds, key_pool,
+            )
 
         result = {
             "status": "success", "heading": f"(File Group: {file_key})", "file_key": file_key,
             "appended_to_existing_file": bool(existing_group), "dy_code": dy_code_clean,
             "dy_ques_prefix": custom_dy_ques_prefix, "difficulty": clean_difficulty,
-            "generated_at": created_at, "language": language_name, "total_pdf_pages": total_pages,
-            "count": len(all_file_questions), "newly_added_count": len(added_questions),
+            "generated_at": state.created_at, "language": language_name, "total_pdf_pages": total_pages,
+            "count": len(all_file_questions), "newly_added_count": len(state.added_questions),
             "requested_count": num_questions,
-            "duplicate_skipped_count": len(duplicate_hits), "language_rejected_count": len(language_rejects),
-            "length_rejected_count": len(length_rejects), "type_breakdown": type_breakdown,
+            "duplicate_skipped_count": len(state.duplicate_hits), "language_rejected_count": len(state.language_rejects),
+            "length_rejected_count": len(state.length_rejects), "type_breakdown": state.type_breakdown,
             "quota_limited": quota_limited, "quota_limited_reason": quota_limited_reason,
             "message": message, "questions": all_file_questions,
             "generation_seconds": generation_seconds, "generation_time_budget": generation_time_budget,
@@ -1258,7 +1468,7 @@ async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_q
 
         job["status"] = "done"
         job["result"] = result
-        set_progress(stage="Done", generated=len(added_questions))
+        set_progress(stage="Done", generated=len(state.added_questions))
 
     except HTTPException as e:
         job["status"] = "error"
@@ -1268,6 +1478,7 @@ async def _run_generation_job(job_id, pdf_bytes, board, standard, subject, num_q
         job["status"] = "error"
         job["error"] = f"An unexpected error occurred: {str(e)}"
         job["error_status_code"] = 500
+
 
 @app.post("/generate-questions/start")
 async def generate_questions_start(
@@ -1288,7 +1499,7 @@ async def generate_questions_start(
         "progress": {"stage": "Queued", "generated": 0, "total": num_questions, "wave": 0},
         "result": None, "error": None,
     }
-    asyncio.create_task(_run_generation_job(
+    _spawn_background_task(_run_generation_job(
         job_id, pdf_bytes, board, standard, subject, num_questions, difficulty, dy_code, dy_ques_prefix
     ))
     return {"status": "success", "job_id": job_id}
@@ -1329,21 +1540,63 @@ async def generate_questions(
         raise HTTPException(status_code=job.get("error_status_code", 500), detail=job["error"])
     return job["result"]
 
-@app.post("/push-to-live")
-async def push_to_live(payload: PushToLiveRequest):
+def _ensure_live_db_configured():
     if not LIVE_DB_API_URL or not LIVE_DB_API_TOKEN:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="LIVE_DB_API_URL / LIVE_DB_API_TOKEN are not configured on the server (.env).")
+
+def _load_push_to_live_rows(payload: "PushToLiveRequest"):
+    if payload.dy_ques_ids:
+        return fetch_rows_by_dy_ques_ids(payload.dy_ques_ids)
+    return fetch_filtered_rows(payload.file_key, None, None, None)
+
+async def _push_row_to_live(client, live_order, row, payload):
+    dy_ques_id = row[1]
+    try:
+        live_payload = row_to_live_payload(row, payload.exam_type, payload.exam_code)
+        live_payload["qsOrder"] = live_order
+        ok, detail = await post_question_to_live_db(client, live_payload)
+    except Exception as e:
+        ok, detail = False, f"Unexpected error building/sending payload: {e}"
+        live_payload = {"quesId": dy_ques_id}
+    await asyncio.to_thread(log_push_result, dy_ques_id, payload.exam_type, live_payload.get("quesId"), ok, detail)
+    return {"dy_ques_id": dy_ques_id, "quesId": live_payload.get("quesId"), "response": detail,
+            "_live_order": live_order, "_ok": ok}
+
+async def _retry_one_failed_push(client, item, rows_to_push, payload):
+    """Give a failed push one more attempt after the first pass through the batch
+    finishes, so a transient error on one item doesn't block the rest."""
+    dy_ques_id = item["dy_ques_id"]
+    row = next((r for r in rows_to_push if r[1] == dy_ques_id), None)
+    if row is None:
+        return None, item
+    live_payload = row_to_live_payload(row, payload.exam_type, payload.exam_code)
+    live_payload["qsOrder"] = item["_live_order"]
+    ok, detail = await post_question_to_live_db(client, live_payload)
+    await asyncio.to_thread(log_push_result, dy_ques_id, payload.exam_type, live_payload.get("quesId"), ok, detail)
+    if ok:
+        return {"dy_ques_id": dy_ques_id, "quesId": live_payload.get("quesId"), "response": detail}, None
+    item["response"] = detail
+    return None, item
+
+async def _retry_failed_pushes(client, failed, rows_to_push, payload):
+    recovered, still_failed = [], []
+    for item in failed:
+        newly_pushed, unresolved = await _retry_one_failed_push(client, item, rows_to_push, payload)
+        if newly_pushed:
+            recovered.append(newly_pushed)
+        else:
+            still_failed.append(unresolved)
+    return recovered, still_failed
+
+@app.post("/push-to-live")
+async def push_to_live(payload: PushToLiveRequest):
+    _ensure_live_db_configured()
     if not payload.file_key and not payload.dy_ques_ids:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
             detail="Provide either file_key (push a whole batch) or dy_ques_ids (push a specific selection).")
 
-    def load_rows():
-        if payload.dy_ques_ids:
-            return fetch_rows_by_dy_ques_ids(payload.dy_ques_ids)
-        return fetch_filtered_rows(payload.file_key, None, None, None)
-
-    rows = await asyncio.to_thread(load_rows)
+    rows = await asyncio.to_thread(_load_push_to_live_rows, payload)
     if not rows:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No matching questions found.")
 
@@ -1356,42 +1609,14 @@ async def push_to_live(payload: PushToLiveRequest):
     to_push = list(enumerate(rows_to_push, 1))
     pushed, failed = [], []
 
-    async def push_one(client, live_order, row):
-        dy_ques_id = row[1]
-        try:
-            live_payload = row_to_live_payload(row, payload.exam_type, payload.exam_code)
-            live_payload["qsOrder"] = live_order
-            ok, detail = await post_question_to_live_db(client, live_payload)
-        except Exception as e:
-            ok, detail = False, f"Unexpected error building/sending payload: {e}"
-            live_payload = {"quesId": dy_ques_id}
-        await asyncio.to_thread(log_push_result, dy_ques_id, payload.exam_type, live_payload.get("quesId"), ok, detail)
-        return {"dy_ques_id": dy_ques_id, "quesId": live_payload.get("quesId"), "response": detail,
-                "_live_order": live_order, "_ok": ok}
-
     async with httpx.AsyncClient() as client:
         for order, row in to_push:
-            item = await push_one(client, order, row)
+            item = await _push_row_to_live(client, order, row, payload)
             (pushed if item.pop("_ok") else failed).append(item)
 
         if failed:
-            still_failed = []
-            for item in failed:
-                dy_ques_id = item["dy_ques_id"]
-                row = next((r for r in rows_to_push if r[1] == dy_ques_id), None)
-                if row is None:
-                    still_failed.append(item)
-                    continue
-                live_payload = row_to_live_payload(row, payload.exam_type, payload.exam_code)
-                live_payload["qsOrder"] = item["_live_order"]
-                ok, detail = await post_question_to_live_db(client, live_payload)
-                await asyncio.to_thread(log_push_result, dy_ques_id, payload.exam_type, live_payload.get("quesId"), ok, detail)
-                if ok:
-                    pushed.append({"dy_ques_id": dy_ques_id, "quesId": live_payload.get("quesId"), "response": detail})
-                else:
-                    item["response"] = detail
-                    still_failed.append(item)
-            failed = still_failed
+            recovered, failed = await _retry_failed_pushes(client, failed, rows_to_push, payload)
+            pushed.extend(recovered)
 
     for item in pushed + failed:
         item.pop("_live_order", None)
@@ -1402,18 +1627,7 @@ async def push_to_live(payload: PushToLiveRequest):
         "all_pushed": len(pushed) == len(to_push) and len(failed) == 0, "pushed": pushed, "failed": failed,
     }
 
-@app.post("/push-json-to-live")
-async def push_json_to_live(
-    file: Annotated[UploadFile, File()],
-    exam_type: Annotated[Literal["daily", "schedule", "online"], Form()],
-    exam_code: Annotated[Optional[str], Form()] = None,
-    force: Annotated[bool, Form()] = False,
-):
-    if not LIVE_DB_API_URL or not LIVE_DB_API_TOKEN:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="LIVE_DB_API_URL / LIVE_DB_API_TOKEN are not configured on the server (.env).")
-
-    raw = await file.read()
+def _parse_uploaded_questions_json(raw: bytes):
     try:
         data = json.loads(raw.decode("utf-8-sig"))
     except Exception as e:
@@ -1424,26 +1638,58 @@ async def push_json_to_live(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
             detail="JSON must contain a 'questions' array (or be a top-level array) with at least one question. "
                    "Each item needs dy_ques_id, dy_question, dy_ans_1..4 and dy_correct_ans.")
+    return questions
 
-    required_fields = ("dy_ques_id", "dy_question", "dy_ans_1", "dy_ans_2", "dy_ans_3", "dy_ans_4", "dy_correct_ans")
+REQUIRED_PUSH_JSON_FIELDS = ("dy_ques_id", "dy_question", "dy_ans_1", "dy_ans_2", "dy_ans_3", "dy_ans_4", "dy_correct_ans")
+
+def _validate_one_json_question(idx, q, seen_ids):
+    """Returns ("valid", q) or ("invalid", <invalid_item_dict>)."""
+    if not isinstance(q, dict):
+        return "invalid", {"index": idx, "reason": "not a JSON object"}
+    missing = [f for f in REQUIRED_PUSH_JSON_FIELDS if not str(q.get(f, "")).strip()]
+    if missing:
+        return "invalid", {"index": idx, "dy_ques_id": q.get("dy_ques_id"),
+                            "reason": f"missing/empty fields: {', '.join(missing)}"}
+    if q["dy_ques_id"] in seen_ids:
+        return "invalid", {"index": idx, "dy_ques_id": q.get("dy_ques_id"),
+                            "reason": "duplicate dy_ques_id within uploaded file"}
+    seen_ids.add(q["dy_ques_id"])
+    return "valid", q
+
+def _split_valid_and_invalid_questions(questions):
     valid_items, invalid_items = [], []
     seen_ids = set()
     for idx, q in enumerate(questions):
-        if not isinstance(q, dict):
-            invalid_items.append({"index": idx, "reason": "not a JSON object"})
-            continue
-        missing = [f for f in required_fields if not str(q.get(f, "")).strip()]
-        if missing:
-            invalid_items.append({"index": idx, "dy_ques_id": q.get("dy_ques_id"), "reason": f"missing/empty fields: {', '.join(missing)}"})
-            continue
-        if q["dy_ques_id"] in seen_ids:
-            invalid_items.append({"index": idx, "dy_ques_id": q.get("dy_ques_id"), "reason": "duplicate dy_ques_id within uploaded file"})
-            continue
-        seen_ids.add(q["dy_ques_id"])
-        valid_items.append(q)
-
+        kind, payload = _validate_one_json_question(idx, q, seen_ids)
+        (valid_items if kind == "valid" else invalid_items).append(payload)
     if not valid_items:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No valid questions found in the uploaded JSON.")
+    return valid_items, invalid_items
+
+async def _push_json_item_to_live(client, live_order, q, exam_type, exam_code):
+    dy_ques_id = q["dy_ques_id"]
+    try:
+        live_payload = dict_to_live_payload(q, exam_type, exam_code)
+        live_payload["qsOrder"] = live_order
+        ok, detail = await post_question_to_live_db(client, live_payload)
+    except Exception as e:
+        ok, detail = False, f"Unexpected error building/sending payload: {e}"
+        live_payload = {"quesId": dy_ques_id}
+    await asyncio.to_thread(log_push_result, dy_ques_id, exam_type, live_payload.get("quesId"), ok, detail)
+    return {"dy_ques_id": dy_ques_id, "quesId": live_payload.get("quesId"), "response": detail, "_ok": ok}
+
+@app.post("/push-json-to-live")
+async def push_json_to_live(
+    file: Annotated[UploadFile, File()],
+    exam_type: Annotated[Literal["daily", "schedule", "online"], Form()],
+    exam_code: Annotated[Optional[str], Form()] = None,
+    force: Annotated[bool, Form()] = False,
+):
+    _ensure_live_db_configured()
+
+    raw = await file.read()
+    questions = _parse_uploaded_questions_json(raw)
+    valid_items, invalid_items = _split_valid_and_invalid_questions(questions)
 
     all_ids = [q["dy_ques_id"] for q in valid_items]
     already_pushed = set()
@@ -1454,21 +1700,9 @@ async def push_json_to_live(
     to_push = list(enumerate(items_to_push, 1))
     pushed, failed = [], []
 
-    async def push_one(client, live_order, q):
-        dy_ques_id = q["dy_ques_id"]
-        try:
-            live_payload = dict_to_live_payload(q, exam_type, exam_code)
-            live_payload["qsOrder"] = live_order
-            ok, detail = await post_question_to_live_db(client, live_payload)
-        except Exception as e:
-            ok, detail = False, f"Unexpected error building/sending payload: {e}"
-            live_payload = {"quesId": dy_ques_id}
-        await asyncio.to_thread(log_push_result, dy_ques_id, exam_type, live_payload.get("quesId"), ok, detail)
-        return {"dy_ques_id": dy_ques_id, "quesId": live_payload.get("quesId"), "response": detail, "_ok": ok}
-
     async with httpx.AsyncClient() as client:
         for order, q in to_push:
-            item = await push_one(client, order, q)
+            item = await _push_json_item_to_live(client, order, q, exam_type, exam_code)
             (pushed if item.pop("_ok") else failed).append(item)
 
     return {
@@ -1514,13 +1748,31 @@ async def get_files_history():
                        MIN(created_at) as first_generated_at, MAX(created_at) as last_generated_at
                 FROM quiz_questions WHERE file_key IS NOT NULL GROUP BY file_key
             """)
-            return cursor.fetchall()
+            rows = cursor.fetchall()
+
+            cursor.execute("""
+                SELECT q.file_key, l.exam_type, COUNT(*) as pushed_count
+                FROM live_push_log l
+                JOIN quiz_questions q ON q.dy_ques_id = l.dy_ques_id
+                WHERE l.status = 'success'
+                GROUP BY q.file_key, l.exam_type
+            """)
+            pushed_map = {}
+            for file_k, exam_t, cnt in cursor.fetchall():
+                if file_k not in pushed_map:
+                    pushed_map[file_k] = {}
+                pushed_map[file_k][exam_t] = cnt
+
+            return rows, pushed_map
 
     try:
-        rows = await asyncio.to_thread(fetch_history)
+        rows, pushed_map = await asyncio.to_thread(fetch_history)
         files_list = [
-            {"file_key": r[0], "standard": r[1], "subject": r[2], "board": r[3],
-             "count": r[4], "generated_at": r[5], "last_updated_at": r[6]} for r in rows
+            {
+                "file_key": r[0], "standard": r[1], "subject": r[2], "board": r[3],
+                "count": r[4], "generated_at": r[5], "last_updated_at": r[6],
+                "pushed": pushed_map.get(r[0], {})
+            } for r in rows
         ]
         return {"status": "success", "files": files_list}
     except Exception as e:
@@ -1554,9 +1806,7 @@ async def get_all_questions(
     standard: Annotated[Optional[str], Query()] = None,
     subject: Annotated[Optional[str], Query()] = None,
 ):
-    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-    response.headers["Pragma"] = "no-cache"
-    response.headers["Expires"] = "0"
+    response.headers.update(NO_CACHE_HEADERS)
     try:
         rows = await asyncio.to_thread(fetch_filtered_rows, file_key, search, standard, subject)
         questions = [row_to_compact_dict(r) for r in rows]
@@ -1578,10 +1828,9 @@ async def download_json(
         questions = [row_to_clean_download_dict(r) for r in rows]
         json_str = json.dumps({"questions": questions}, indent=4, ensure_ascii=False)
         stream = BytesIO(json_str.encode("utf-8"))
-        return StreamingResponse(stream, media_type="application/json", headers={
+        return StreamingResponse(stream, media_type=JSON_CONTENT_TYPE, headers={
             "Content-Disposition": f"attachment; filename={filename_base}.json",
-            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-            "Pragma": "no-cache", "Expires": "0",
+            **NO_CACHE_HEADERS,
         })
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
@@ -1615,11 +1864,12 @@ async def download_text(
         stream = BytesIO(text_buffer.getvalue().encode("utf-8"))
         return StreamingResponse(stream, media_type="text/plain", headers={
             "Content-Disposition": f"attachment; filename={filename_base}.txt",
-            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-            "Pragma": "no-cache", "Expires": "0",
+            **NO_CACHE_HEADERS,
         })
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    server_host = os.getenv("SERVER_HOST", "127.0.0.1")
+    server_port = int(os.getenv("SERVER_PORT", "8000"))
+    uvicorn.run(app, host=server_host, port=server_port)
